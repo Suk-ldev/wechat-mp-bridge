@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "wechat-mp-bridge",
+  "main": "src/index.js",
+  "compatibility_date": "2026-09-24",
+  "workers_dev": true,
+  "services": [
+    {
+      "binding": "BLOG",
+      "service": "imsuk-backend"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "mp.imsuk.cn/*",
+      "zone_name": "imsuk.eu.org"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "wechat-mp-bridge",
+      "database_id": "aff8c515-c56a-4ae9-953d-e15ebf566bbb",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "OAUTH_CLIENT_ID": "7f2b9a4d-8c0e-4156-93a7-18d620f5c719",
+    "OAUTH_REDIRECT_URI": "https://auth.imsuk.cn/callback",
+    "WECHAT_MP_QR_URL": "https://oss.imsuk.cn/handsome/img/wechat8.jpg"
+  }
+}
