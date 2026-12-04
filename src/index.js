@@ -17,8 +17,9 @@ import {
 } from './_lib/store.js';
 
 // 「登录12345」「验证88877」这类才进登录；其它全部转发给时光机。
-// 登录码：既接受「登录123456 / 验证88877」，也接受纯数字「123456」（很多人不发「登录」）。
-const LOGIN_RE = /^(?:登录|验证)?\s*([0-9]{4,8})$/i;
+// 登录码：带「登录/验证」前缀一定当登录；纯数字只有当它命中一个进行中的挑战码才算登录，
+// 否则放行转发（可能是搜文章或时光机内容）。
+const LOGIN_RE = /^(登录|验证)?\s*([0-9]{4,8})$/i;
 
 export default {
   async fetch(request, env, ctx) {
@@ -72,11 +73,19 @@ async function handleWechat(request, env, ctx) {
   const account = field(body, 'ToUserName');
   const reply = (text) => xml(buildTextReply(openid, account, text));
 
-  // 登录类消息：命中验证码就标记 openid，否则提示无效。
-  if (msgType.toLowerCase() === 'text' && LOGIN_RE.test(content)) {
-    const code = content.match(LOGIN_RE)[1];
-    const { matched } = await matchChallenge(env, code, openid);
-    return reply(matched ? '登录成功！请返回网页继续。' : '验证码无效或已过期，请回到网页重新获取。');
+  // 登录类消息：带前缀一定当登录；纯数字只有命中进行中的挑战码才算登录，否则转发（搜文章等）。
+  if (msgType.toLowerCase() === 'text') {
+    const m = content.match(LOGIN_RE);
+    if (m) {
+      const code = m[2];
+      const prefixed = !!m[1];
+      const hasChallenge = !!(await getChallenge(env, code));
+      if (prefixed || hasChallenge) {
+        const { matched } = await matchChallenge(env, code, openid);
+        return reply(matched ? '登录成功！请返回网页继续。' : '验证码无效或已过期，请回到网页重新获取。');
+      }
+      // 纯数字且没有对应挑战码 → 落回转发（搜文章 / 时光机）
+    }
   }
 
   // 其余消息原样转发给博客时光机。
