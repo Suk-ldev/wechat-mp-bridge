@@ -17,7 +17,8 @@ import {
 } from './_lib/store.js';
 
 // 「登录12345」「验证88877」这类才进登录；其它全部转发给时光机。
-const LOGIN_RE = /^(登录|验证)\s*([0-9]{4,8})$/i;
+// 登录码：既接受「登录123456 / 验证88877」，也接受纯数字「123456」（很多人不发「登录」）。
+const LOGIN_RE = /^(?:登录|验证)?\s*([0-9]{4,8})$/i;
 
 export default {
   async fetch(request, env, ctx) {
@@ -73,7 +74,7 @@ async function handleWechat(request, env, ctx) {
 
   // 登录类消息：命中验证码就标记 openid，否则提示无效。
   if (msgType.toLowerCase() === 'text' && LOGIN_RE.test(content)) {
-    const code = content.match(LOGIN_RE)[2];
+    const code = content.match(LOGIN_RE)[1];
     const { matched } = await matchChallenge(env, code, openid);
     return reply(matched ? '登录成功！请返回网页继续。' : '验证码无效或已过期，请回到网页重新获取。');
   }
@@ -133,11 +134,35 @@ async function handleAuthorize(request, env) {
   const code = randomDigits(6);
   await createChallenge(env, code, state, redirectUri, clientId);
 
-  const qrUrl = env?.WECHAT_MP_QR_URL || '';
-  return new Response(page(code, qrUrl, redirectUri, state), {
+  // 二维码内联成 data URI：页面不依赖外链，一次请求全到手。
+  const qr = await getQrDataUri(env?.WECHAT_MP_QR_URL || '');
+  return new Response(page(code, qr, redirectUri, state), {
     status: 200,
     headers: { 'content-type': 'text/html; charset=UTF-8', 'cache-control': 'no-store' },
   });
+}
+
+// 抓取二维码转 base64 data URI；用 Cloudflare 边缘缓存（7 天）加速后续请求。
+async function getQrDataUri(qrUrl) {
+  if (!qrUrl) return '';
+  try {
+    const resp = await fetch(qrUrl, { cf: { cacheTtl: 604800, cacheEverything: true } });
+    if (!resp.ok) return '';
+    const mime = resp.headers.get('content-type') || 'image/jpeg';
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    return `data:${mime};base64,${bytesToBase64(buf)}`;
+  } catch {
+    return '';
+  }
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 // ---- OAuth2 /status：轮询验证码是否命中。wait=1 时长轮询，服务端挂着等命中即返回 ----
@@ -234,8 +259,10 @@ function basicAuth(request) {
   }
 }
 
-function page(code, qrUrl, redirectUri, state) {
-  const qr = qrUrl ? `<img class="qr" src="${qrUrl}" alt="公众号二维码" />` : '';
+function page(code, qr, redirectUri, state) {
+  const qrBlock = qr
+    ? `<img class="qr" src="${qr}" alt="公众号二维码" />`
+    : `<div class="qr qr-empty">暂无二维码</div>`;
   const safeState = JSON.stringify(state);
   const safeRedirect = JSON.stringify(redirectUri);
   return `<!doctype html>
@@ -246,26 +273,55 @@ function page(code, qrUrl, redirectUri, state) {
 <title>微信订阅号登录</title>
 <style>
   :root { color-scheme: light dark; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
-         font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px;
+         font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
          background: #f5f6f7; color: #1f2329; }
-  .card { background: #fff; color: #1f2329; border-radius: 14px; padding: 28px 26px;
-          width: min(92vw, 360px); text-align: center; box-shadow: 0 8px 30px rgba(0,0,0,.08); }
-  .qr { width: 220px; height: 220px; object-fit: contain; margin: 6px auto 14px; }
-  .code { font-size: 34px; font-weight: 700; letter-spacing: .3em; margin: 14px 0 4px;
+  .card { background: #fff; color: #1f2329; border-radius: 16px; padding: 28px 24px 20px;
+          width: min(92vw, 380px); text-align: center; box-shadow: 0 10px 40px rgba(0,0,0,.08); }
+  .title { font-size: 20px; font-weight: 700; margin: 0 0 2px; }
+  .sub { font-size: 13px; color: #6b7280; margin: 0 0 16px; }
+  .qr { width: 200px; height: 200px; object-fit: contain; margin: 0 auto 8px;
+        border-radius: 10px; background: #fff; }
+  .qr-empty { display: grid; place-items: center; background: #f3f4f6; color: #9ca3af; font-size: 13px; }
+  .step { font-size: 13px; color: #6b7280; margin: 0 0 12px; }
+  .code-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 10px 0 6px; }
+  .code { font-size: 42px; font-weight: 800; letter-spacing: .1em; line-height: 1;
           font-variant-numeric: tabular-nums; }
-  .hint { font-size: 13px; color: #6b7280; margin: 8px 0 2px; }
-  .status { font-size: 13px; margin-top: 14px; min-height: 18px; color: #6b7280; }
+  .copy { border: 1px solid #d1d5db; background: transparent; color: inherit; border-radius: 8px;
+          padding: 7px 14px; font-size: 13px; cursor: pointer; transition: transform .12s; }
+  .copy:active { transform: scale(.95); }
+  .send-hint { font-size: 15px; margin: 4px 0 2px; }
+  .send-hint b { color: #0a7d44; font-weight: 700; }
+  .note { font-size: 12px; color: #9ca3af; margin: 0 0 16px; }
+  .status { font-size: 14px; min-height: 20px; color: #6b7280; }
   .status.err { color: #d93025; }
+  .status.ok { color: #0a7d44; }
+
+  @media (prefers-color-scheme: dark) {
+    body { background: #111318; color: #e6e8ee; }
+    .card { background: #1b1e26; color: #e6e8ee; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+    .sub, .step, .status { color: #9ca3af; }
+    .send-hint b { color: #3ddc84; }
+    .note { color: #6b7280; }
+    .copy { border-color: #3a3f4b; }
+    .qr, .qr-empty { background: #fff; }
+  }
 </style>
 </head>
 <body>
   <div class="card">
-    <h1 style="font-size:18px;margin:0 0 4px">微信订阅号登录</h1>
-    ${qr}
-    <div class="hint">关注公众号后，在对话框发送</div>
-    <div class="code">登录${code}</div>
-    <div class="hint">发送成功后本页面将自动跳转</div>
+    <h1 class="title">微信订阅号登录</h1>
+    <p class="sub">用公众号验证身份，无需密码</p>
+    ${qrBlock}
+    <p class="step">① 微信扫码关注公众号</p>
+    <p class="step">② 在公众号对话框发送验证码</p>
+    <div class="code-row">
+      <span class="code">${code}</span>
+      <button class="copy" id="copyBtn" type="button">复制</button>
+    </div>
+    <p class="send-hint">发送 <b>登录${code}</b></p>
+    <p class="note">直接发数字 ${code} 也可以</p>
     <div class="status" id="status">等待发送…</div>
   </div>
 <script>
@@ -273,12 +329,32 @@ const code = ${JSON.stringify(code)};
 const state = ${safeState};
 const redirectUri = ${safeRedirect};
 const statusEl = document.getElementById('status');
+const copyBtn = document.getElementById('copyBtn');
 let finished = false;
 
 function setStatus(text, err) {
   statusEl.textContent = text;
-  statusEl.className = err ? 'status err' : 'status';
+  statusEl.className = err ? 'status err' : (finished ? 'status ok' : 'status');
 }
+
+copyBtn.addEventListener('click', async () => {
+  const text = '登录' + code;
+  const done = () => { copyBtn.textContent = '已复制'; setTimeout(() => { copyBtn.textContent = '复制'; }, 1500); };
+  try {
+    await navigator.clipboard.writeText(text);
+    done();
+  } catch {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+      done();
+    } catch {
+      setStatus('复制失败，请手动输入', true);
+    }
+  }
+});
 
 function redirectWith(authCode) {
   const target = new URL(redirectUri, location.origin);
