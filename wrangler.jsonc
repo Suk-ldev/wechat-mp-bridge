@@ -7,7 +7,7 @@
   "services": [
     {
       "binding": "BLOG",
-      "service": "imsuk-backend"
+      "service": "imsuk-frontend"
     }
   ],
   "routes": [

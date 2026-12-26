@@ -3,7 +3,7 @@
 一个 Cloudflare Worker，让**同一个微信公众号**同时干两件事，不改 Casdoor、不改博客：
 
 1. **登录**：用户给公众号发 `登录123456`，完成「无需认证」的订阅号登录（走标准 OAuth2，Casdoor 用 `Custom` provider 对接）。
-2. **转发**：其它所有消息，通过 **Service Binding** 直连博客后端 Worker（`imsuk-backend`），原样转给时光机（`/api/wechat/mp`），照常攒草稿 / 「发布」写说说。
+2. **转发**：其它所有消息，通过 **Service Binding** 调用博客前端 Worker（`imsuk-frontend`），原样转给时光机（`/api/wechat/mp`），照常攒草稿 / 「发布」写说说。
 
 原理来自《[一种无需认证的微信订阅号登录方案](https://srs.pub/thinking/wechat-mp-login.html)》——只依赖未认证订阅号天生就有的**消息接收**能力，不碰微信开放平台、不碰 `qrcode/create`。
 
@@ -12,7 +12,7 @@
 ```
 公众号消息 ──→ 本 Worker /wechat
                   ├─ 「登录123456 / 验证88877」→ 登录流程（D1 存挑战码）
-                  └─ 其它一切 → env.BLOG.fetch() 直连 imsuk-backend（Service Binding）
+                  └─ 其它一切 → env.BLOG.fetch() 调用 imsuk-frontend → NAS
 ```
 
 登录走标准 OAuth2，Casdoor 用官方 `Custom` provider 对接，**不用 fork、不用重编译**：
@@ -25,11 +25,9 @@
 | `POST /token` | 授权码换 access_token |
 | `GET /userinfo` | Bearer token 换用户（openid） |
 
-## 为什么转发用 Service Binding
+## 转发路径
 
-桥接和博客后端（`imsuk-backend`）都在 Cloudflare 上。如果转发走公网 HTTP（`imsuk.cn`），
-会绕道 EdgeOne（国内 CDN），跨境往返常超过微信的 5 秒超时，导致「发了消息没人回」。
-Service Binding 走 Cloudflare 内网，实测转发 **~150ms**。
+`BLOG` 绑定到 `imsuk-frontend`。前端校验桥接请求的 `X-Origin-Auth` 后，通过 `origin.imsuk.cn` 把请求发到 NAS。公众号登录继续使用桥接服务独立的 `wechat-mp-bridge` 数据库。
 
 ## 部署
 
@@ -58,7 +56,7 @@ wrangler secret put ORIGIN_AUTH_TOKEN        # 博客后端的回源共享密钥
 }
 ```
 
-改 `services` 里的 `imsuk-backend` 为你的博客后端 Worker 名。最后：
+核对 `services` 里的博客前端 Worker 名称后部署。
 
 ```bash
 wrangler deploy

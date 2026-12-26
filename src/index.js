@@ -96,7 +96,7 @@ async function handleWechat(request, env, ctx) {
 // 博客用同一个公众号 Token 重新验签，所以转发是透明的。微信 5 秒超时，所以转发
 // 设 4 秒超时：超时则先回空体 ack（避免微信重试），再把转发丢到 waitUntil 后台补做。
 async function forward(env, body, url, ctx) {
-  // 直连博客后端 Worker（Service Binding），走 Cloudflare 内网，不过 DNS/EdgeOne。
+  // 绑定博客前端 Worker，由它校验回源身份并转发到 NAS。
   const targetUrl = `https://origin.imsuk.cn/api/wechat/mp${url.search}`;
   const headers = { 'content-type': 'text/xml; charset=UTF-8' };
   const originAuth = env?.ORIGIN_AUTH_TOKEN;
