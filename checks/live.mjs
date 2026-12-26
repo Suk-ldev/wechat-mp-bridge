@@ -37,6 +37,12 @@ function pass(ok,label) {
   if (!ok) throw Error('Failed: ' + label);
   console.log('ok:',label);
 }
+// Only inspect our synthetic login. No global key scan or stored user data.
+async function expiry(kind, id, limit) {
+  const seconds = await redis.ttl(key(kind, id));
+  pass(seconds > 0 && seconds <= limit, kind + ' has a bounded lifetime');
+  return seconds;
+}
 try {
   stage='Redis connection'; await redis.connect();
   stage='endpoint isolation';
@@ -55,6 +61,7 @@ try {
   ownCode=html.match(/const code = "(\d{6})";/)?.[1];
   proof=html.match(/const proof = "([0-9a-f]{48})";/)?.[1];
   pass(!!ownCode && !!proof, 'fresh isolated challenge');
+  const originalTtl = await expiry('ch', ownCode, 600);
   stage='status';
   const status=async (headers={},extra='')=>(await read('/status?code='+ownCode+extra,{headers})).json();
   const headers={'X-MP-Flow':proof};
@@ -66,7 +73,9 @@ try {
   const result=await waiting;
   ownAuth=result.code;
   pass(result.status==='success' && !!ownAuth,'long poll completed');
+  await expiry('auth', ownAuth, 300);
   await invoke('/wechat',ownCode);
+  await expiry('ch', ownCode, originalTtl);
   pass((await status(headers)).code===ownAuth,'duplicate callback is idempotent');
   stage='token';
   const redeem=()=>read('/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},
@@ -75,6 +84,8 @@ try {
   const twins=await Promise.all([redeem(),redeem()]);
   pass(twins.filter(r=>r.status===200).length===1 && twins.some(r=>r.status===400),'single atomic token exchange');
   ownToken=(await twins.find(r=>r.ok).json()).access_token;
+  pass(await redis.exists(key('auth',ownAuth)) === 0, 'redeemed authorization code removed');
+  await expiry('token', ownToken, 3600);
   const me=await (await read('/userinfo',{headers:{Authorization:'Bearer '+ownToken}})).json();
   pass(me.ok && me.id===visitor && me.username==='wx_'+visitor && me.displayName==='微信用户','unchanged identity mapping');
   stage='visitor search';
