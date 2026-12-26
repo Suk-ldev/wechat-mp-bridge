@@ -13,13 +13,6 @@ export function wechatSignature(parts) {
   return sha1Hex([...parts].sort().join(''));
 }
 
-// 6 位数字验证码。crypto.getRandomValues 足够，登录码不要求密码学均匀。
-export function randomDigits(n = 6) {
-  const arr = new Uint8Array(n);
-  crypto.getRandomValues(arr);
-  return Array.from(arr, (b) => b % 10).join('');
-}
-
 // 高熵一次性 token（授权码 / access_token）。
 export function randomToken(bytes = 24) {
   const arr = new Uint8Array(bytes);

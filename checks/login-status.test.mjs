@@ -1,19 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import bridge from '../src/index.js';
+import bridge from '../app/src/index.js';
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-async function loginPage() {
+async function loginPage(slash = '') {
   const client = 'test';
   const redirect = 'https://app.invalid/callback';
   const query = new URLSearchParams({
     response_type: 'code', client_id: client, redirect_uri: redirect, state: 'fixture',
   });
+  const href = 'https://bridge.invalid/authorize' + slash + '?' + query;
   const page = await bridge.fetch(new Request('https://bridge.invalid/authorize?' + query), {
     OAUTH_CLIENT_ID: client, OAUTH_REDIRECT_URI: redirect,
-    DB: {prepare() { return {bind() { return {async run() {}}; }}; }},
+    redis: {set: async () => 'OK'}, qr: 'data:image/jpeg;base64,dGVzdA==',
   });
   const html = await page.text();
   const document = new EventTarget(), window = new EventTarget();
@@ -23,10 +24,10 @@ async function loginPage() {
   let seq = 0;
   const context = {
     URL, document, window, AbortController,
-    location: {origin:'https://bridge.invalid', set href(url) { jumps.push(url); }},
+    location: {origin:'https://bridge.invalid', get href() { return href; }, set href(url) { jumps.push(url); }},
     fetch(url, options) {
       return new Promise((resolve, reject) => {
-        calls.push({url, signal:options.signal, reject, respond(data, status = 200) {
+        calls.push({url, headers:options.headers, signal:options.signal, reject, respond(data, status = 200) {
           resolve(Response.json(data, {status}));
         }});
       });
@@ -104,4 +105,15 @@ test('timeout or HTTP error gives feedback and retries without a duplicate loop'
   await flush();
   assert.equal(p.jumps.length, 1);
   assert.equal(p.timers.size, 0);
+});
+
+test('polling follows the public route and keeps the private proof out of URLs', async () => {
+  for (const slash of ['', '/']) {
+    const page = await loginPage(slash);
+    assert.equal(page.calls.length, 1);
+    const { url, headers } = page.calls[0];
+    assert.equal(new URL(url).pathname, '/status');
+    assert.match(headers['X-MP-Flow'], /^[0-9a-f]{48}$/);
+    assert.equal(url.includes(headers['X-MP-Flow']), false);
+  }
 });

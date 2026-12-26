@@ -1,4 +1,4 @@
-// HTTP / env 工具（Cloudflare Worker 版）。
+// HTTP / env 工具（本地桥接服务）。
 
 export function json(data, init = {}) {
   const headers = new Headers(init.headers || {});

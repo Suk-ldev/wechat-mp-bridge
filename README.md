@@ -1,98 +1,73 @@
-# wechat-mp-bridge
+# 微信公众号桥接服务
 
-一个 Cloudflare Worker，让**同一个微信公众号**同时干两件事，不改 Casdoor、不改博客：
+同一个公众号同时提供登录、文章搜索和站长时光机。服务在 NAS 上独立运行，不依赖 Cloudflare Worker、D1、KV 或定时同步任务。域名入口为 `https://mp.imsuk.cn`，EdgeOne 回源到 NAS 的 HTTP 18787 端口。桥接容器复用本机 Redis 和博客容器网络。
 
-1. **登录**：用户给公众号发 `登录123456`，完成「无需认证」的订阅号登录（走标准 OAuth2，Casdoor 用 `Custom` provider 对接）。
-2. **转发**：其它所有消息，通过 **Service Binding** 调用博客前端 Worker（`imsuk-frontend`），原样转给时光机（`/api/wechat/mp`），照常攒草稿 / 「发布」写说说。
+## 请求流程
 
-原理来自《[一种无需认证的微信订阅号登录方案](https://srs.pub/thinking/wechat-mp-login.html)》——只依赖未认证订阅号天生就有的**消息接收**能力，不碰微信开放平台、不碰 `qrcode/create`。
-
-## 架构
-
-```
-公众号消息 ──→ 本 Worker /wechat
-                  ├─ 「登录123456 / 验证88877」→ 登录流程（D1 存挑战码）
-                  └─ 其它一切 → env.BLOG.fetch() 调用 imsuk-frontend → NAS
-```
-
-登录走标准 OAuth2，Casdoor 用官方 `Custom` provider 对接，**不用 fork、不用重编译**：
-
-| 路径 | 用途 |
+| 路径 | 作用 |
 |---|---|
-| `GET/POST /wechat` | 公众号服务器配置回调（echostr 验签 + 消息） |
-| `GET /authorize` | OAuth2 授权页（二维码 + 验证码 + 长轮询） |
-| `GET /status` | 轮询验证码是否命中（`?wait=1` 长轮询） |
-| `POST /token` | 授权码换 access_token |
-| `GET /userinfo` | Bearer token 换用户（openid） |
+| `GET /authorize` | 校验 OAuth 客户端和固定回调地址，生成六位验证码，直接嵌入本机二维码图片 |
+| `GET /status` | 轮询验证码，只有持有本次授权页 `X-MP-Flow` 的请求可取回授权码 |
+| `GET /wechat` | 公众号服务器验签，成功时原样返回 echostr |
+| `POST /wechat` | 公众号文字消息分流，登录验证码就地处理，其余消息直达博客 |
+| `POST /token` | Casdoor 使用客户端凭据换取短期令牌，支持表单或 Basic 身份认证 |
+| `GET /userinfo` | Casdoor 使用 Bearer 令牌获取身份，也兼容 POST |
 
-## 转发路径
+微信公众号后台使用**明文模式**，服务器地址为 `https://mp.imsuk.cn/wechat`。与旧 Worker 一样，登录需要明文字段和标准签名，未实现纯加密消息解密。不要切换到安全模式。Casdoor 保留原 Custom Provider 及身份映射，用户标识仍是 OpenID，用户名仍用 `wx_` 前缀。服务不负责创建或迁移长期账号。
 
-`BLOG` 绑定到 `imsuk-frontend`。前端校验桥接请求的 `X-Origin-Auth` 后，通过 `origin.imsuk.cn` 把请求发到 NAS。公众号登录继续使用桥接服务独立的 `wechat-mp-bridge` 数据库。
+带「登录」或「验证」前缀的 4 至 8 位数字只用于登录。纯数字仅在有对应挑战时用于登录。其余消息按原始签名参数和 XML 转交博客 `/api/wechat/mp`。桥接固定使用 Docker 内网主机 `blog-backend-1:8080`、来源站 Host `origin.imsuk.cn` 和本机回源密钥。博客再次验签并自行判断发布者身份。普通访客发送关键词会收到相关公开文章，站长消息保留草稿和发布行为。转发最多等待 3.65 秒，失败时提示稍后重试，不自动重发写操作。
 
-## 部署
+## 重新部署
 
-```bash
-npm install -g wrangler   # 或 npx wrangler
-wrangler login
-wrangler d1 create wechat-mp-bridge --location apac
-wrangler d1 migrations apply DB --remote
+在 NAS 上用 root 操作。工作目录固定为 `/vol1/1000/Docker/wechat-bridge`，与 Blog 同级。现有部署更新时只同步下列源码及配置模板，保留 `private/`、`files/` 及 `backup/`。不要覆盖 Redis、博客配置或修改旧服务。
+
+1. 确认 Docker Compose v2、Node.js 22.14 或更高版本、两个既有网络 `blog_local` 和 `1panel-network` 可用。博客、Redis 分别在这两个网络可达。Compose 固定 Node 22 Alpine 镜像摘要并禁止自动拉取，首次安装前可手工预取对应镜像。
+2. 将 `compose.yaml`、`app/`、`checks/`、`tools/`、`settings.example.json` 和本说明放入上述目录，保留目录外层权限 0700。生产目录不要存放版本库、日志、OAuth 响应或测试输出。
+3. 依照以下步骤准备依赖与配置。安装依赖需要访问 npm，已有同版本运行依赖时也可以离线复用。容器按 UID 1000、GID 1001 运行。
+
+```sh
+cd /vol1/1000/Docker/wechat-bridge
+umask 077
+install -d -m 0700 -o 1000 -g 1001 private files
+docker pull "$(awk '/^    image: / {print $2; exit}' compose.yaml)"
+npm ci --prefix app --ignore-scripts --omit=dev --no-audit --no-fund
+chown -R 1000:1001 app
 ```
 
-**密钥用 `wrangler secret` 注入，不写进仓库**（本地开发用 `.dev.vars`，见 `.gitignore`）：
+首次从旧服务迁入时，传入旧部署的本地变量文件和博客环境文件路径，工具只取所需字段，并检查双方微信及回源配置一致。没有旧变量文件时，复制 `settings.example.json` 为 `private/settings.json` 并手动补齐。Redis 使用内部可达的主机名和博客既有数据库编号。回调地址必须是与 Casdoor 完全一致的 HTTPS 地址。
 
-```bash
-wrangler secret put WECHAT_MP_TOKEN          # 公众号服务器配置的 Token
-wrangler secret put OAUTH_CLIENT_SECRET      # 自定义的 OAuth2 client secret
-wrangler secret put ORIGIN_AUTH_TOKEN        # 博客后端的回源共享密钥（X-Origin-Auth）
+```sh
+node tools/import-settings.mjs /path/to/old/.dev.vars /vol1/1000/Docker/Blog/backend/.env
+chown 1000:1001 private/settings.json
+chmod 0600 private/settings.json
 ```
 
-`wrangler.jsonc` 里保留非机密的 `vars`（client id、回调地址、二维码图），按你的环境改：
+4. 将原公众号关注二维码安装为 `files/subscribe.img`。工具仅接受本地 JPEG 或公开配置中的指定 OSS 域名 HTTPS 地址，先解码核实为微信关注链接，再替换图片。仅安装图片时需要 Python 依赖，运行时不加载这些依赖。原图未包含在 Git 仓库中。
 
-```jsonc
-"vars": {
-  "OAUTH_CLIENT_ID": "你的 client id",
-  "OAUTH_REDIRECT_URI": "https://你的casdoor/callback",
-  "WECHAT_MP_QR_URL": "公众号关注二维码图片地址（可空）"
-}
+```sh
+python3 -m pip install --target tools/zxing --no-cache-dir Pillow zxing-cpp==3.2.2
+PYTHONPATH="$PWD/tools/zxing" python3 -B tools/install-qr.py /path/to/subscription.jpg
 ```
 
-核对 `services` 里的博客前端 Worker 名称后部署。
+5. 验证并启动。首次部署或更新应用、配置、图片后，重建此容器以便重新加载。以下操作只针对桥接服务。
 
-```bash
-wrangler deploy
+```sh
+node --test checks/*.test.mjs
+docker compose config -q
+docker compose up -d --no-deps --force-recreate --wait bridge
+docker compose ps
 ```
 
-## 公众号后台配置
+## 入口和运行验证
 
-「设置与开发 → 基本配置 → 服务器配置」：
+- 外部映射为 `0.0.0.0:18787`，只提供 HTTP。公网入口使用 HTTPS，建议在防火墙限制 18787 的来源，避免客户端直接经明文传输授权信息。入口保留原路径、查询串、请求体、`Authorization` 和 `X-MP-Flow`，禁用全路径缓存。桥接使用固定规范域名和配置中的回调地址，不根据入站 Host 或转发头生成回调。
+- 健康检查只在容器内部的 `127.0.0.1:8081` 监听。对外 `/healthz`、带额外前缀的路径及无关路径均返回 404。Docker 不记录应用日志。
+- `node checks/live.mjs` 是可选的本机集成检查。只在已部署目录执行，要求宿主机 127.0.0.1 上能用同一配置访问 Redis。测试仅调用本机端口，使用虚构访客验证回调、二维码、长轮询、重复回调、并发换码、身份映射和文章搜索，并清理本次测试创建的键。不会操作站长草稿或发布消息，不打印身份、令牌、搜索正文和回调地址。该检查不代表微信客户端和外部入口已经实测。
 
-- **URL**：`https://<你的域名>/wechat`
-- **Token**：与 `WECHAT_MP_TOKEN` 相同
-- **消息加解密方式**：**「明文模式」**（桥接只做明文，不做 AES）
+## 状态与回退
 
-## Casdoor 配置
+- Redis 只使用 `wechat-bridge:v1:` 前缀。验证码 10 分钟、一次性授权码 5 分钟、访问令牌 1 小时。已有博客数据库和 Redis 配置不变。授权页面带独立校验凭据，重复消息复用同一次授权，换码通过 Redis 原子操作完成。
+- 旧 D1 表结构见 `migrations/0001_init.sql`。其中只有短期登录状态，旧页面在切换后应重新打开授权页。已登录的博客或 Casdoor 账号无需重新绑定。
+- 需要回退 NAS 版本时，在保留私有配置和原图的前提下恢复上一个 NAS 版本，按部署步骤重建该容器。历史 Worker 最后一个版本为 `012b0e0`，仅供查阅和单独恢复，其云端资源需要另行准备。此仓库没有自动部署旧 Worker 的流程。
 
-新增 provider（`Custom`，不用 fork）：
-
-| 字段 | 值 |
-|---|---|
-| Category | `OAuth` |
-| Type | `Custom` |
-| Client ID / Secret | 与桥接里的 `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` 相同 |
-| Custom Auth URL | `https://<你的域名>/authorize` |
-| Custom Token URL | `https://<你的域名>/token` |
-| Custom User Info URL | `https://<你的域名>/userinfo` |
-| UserMapping | 标识符 → `id`，用户名 → `username`，显示名称 → `displayName`，其余删掉 |
-
-在应用的「Providers」页签添加它即可。登录页点它 → 跳授权页 → 公众号发 `登录123456` → 自动登录。
-
-## 登录消息格式
-
-- `登录123456`、`验证88877`（`登录`/`验证` 后跟 4~8 位数字）→ 登录流程。
-- **其它一切**（文字 / 图片 / 链接 / 事件）→ 转发给博客时光机。
-
-## 已知限制
-
-1. 验证码 / 授权码 / token 存在 D1，强一致，无 KV 那 60 秒延迟。
-2. 只支持明文消息（公众号必须明文模式）。
-3. openid 当用户唯一标识，未认证订阅号没有 unionid，跨账号/主体无法合并用户。
+配置、原图、内部备份和任何会话数据都不能提交到版本库。

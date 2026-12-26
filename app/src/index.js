@@ -1,32 +1,38 @@
-// 微信订阅号桥接 —— Cloudflare Worker 入口。
+// 微信订阅号桥接 —— 本地服务入口。
 //
 // 一个公众号同时干两件事：
 //   1. 登录：用户发「登录123456」→ 走标准 OAuth2（Casdoor 用 Custom provider 对接）
-//   2. 转发：其它所有消息原样转发给博客时光机 /api/wechat/mp
+//   2. 转发：其它消息原样转发到博客 /api/wechat/mp，由博客处理访客搜索和站长时光机
 
+import { timingSafeEqual } from 'node:crypto';
 import { fail, ok, reqEnv, xml } from './_lib/http.js';
-import { randomDigits, wechatSignature } from './_lib/crypto.js';
+import { wechatSignature } from './_lib/crypto.js';
 import { buildTextReply, field } from './_lib/xml.js';
 import {
-  consumeAuthCode,
+  exchangeCode,
   createChallenge,
   getAccessToken,
   getChallenge,
   matchChallenge,
-  mintAccessToken,
+  TOKEN_SECONDS,
 } from './_lib/store.js';
 
-// 「登录12345」「验证88877」这类才进登录；其它全部转发给时光机。
+// 「登录12345」「验证88877」这类才进登录；其它全部转发给博客。
 // 登录码：带「登录/验证」前缀一定当登录；纯数字只有当它命中一个进行中的挑战码才算登录，
 // 否则放行转发（可能是搜文章或时光机内容）。
 const LOGIN_RE = /^(登录|验证)?\s*([0-9]{4,8})$/i;
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     const path = new URL(request.url).pathname.replace(/\/+$/u, '') || '/';
+    const methods = { '/authorize': ['GET'], '/status': ['GET'], '/wechat': ['GET', 'POST'],
+      '/token': ['POST'], '/userinfo': ['GET', 'POST'] }[path];
+    if (methods && !methods.includes(request.method)) {
+      return new Response(null, { status: 405, headers: { Allow: methods.join(', ') } });
+    }
     switch (path) {
       case '/wechat':
-        return handleWechat(request, env, ctx);
+        return handleWechat(request, env);
       case '/authorize':
         return handleAuthorize(request, env);
       case '/status':
@@ -43,34 +49,33 @@ export default {
 
 // ---- 公众号回调：GET 验签，POST 消息（登录 vs 转发） ----
 
-async function handleWechat(request, env, ctx) {
+async function handleWechat(request, env) {
   const url = new URL(request.url);
   const token = reqEnv(env, 'WECHAT_MP_TOKEN');
   const signature = url.searchParams.get('signature') ?? '';
   const timestamp = url.searchParams.get('timestamp') ?? '';
   const nonce = url.searchParams.get('nonce') ?? '';
 
+  if (!timestamp || !nonce || !/^[a-f0-9]{40}$/.test(signature)) return new Response('invalid', {status: 403});
+  const expected = await wechatSignature([token, timestamp, nonce]);
+  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+    return new Response('signature mismatch', { status: 403 });
+  }
   if (request.method === 'GET') {
     const echostr = url.searchParams.get('echostr') ?? '';
-    const expected = await wechatSignature([token, timestamp, nonce]);
-    if (signature !== expected) return new Response('signature mismatch', { status: 403 });
     return new Response(echostr, {
       status: 200,
       headers: { 'content-type': 'text/plain; charset=UTF-8', 'cache-control': 'private, no-store' },
     });
   }
-  if (request.method !== 'POST') {
-    return new Response(null, { status: 405, headers: { Allow: 'GET, POST' } });
-  }
-
-  const expected = await wechatSignature([token, timestamp, nonce]);
-  if (signature !== expected) return new Response('signature mismatch', { status: 403 });
-
   const body = await request.text();
   const msgType = field(body, 'MsgType');
   const content = field(body, 'Content');
   const openid = field(body, 'FromUserName');
   const account = field(body, 'ToUserName');
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(openid) || !/^[A-Za-z0-9_-]{1,128}$/.test(account)) {
+    return xml('');
+  }
   const reply = (text) => xml(buildTextReply(openid, account, text));
 
   // 登录类消息：带前缀一定当登录；纯数字只有命中进行中的挑战码才算登录，否则转发（搜文章等）。
@@ -79,51 +84,23 @@ async function handleWechat(request, env, ctx) {
     if (m) {
       const code = m[2];
       const prefixed = !!m[1];
-      const hasChallenge = !!(await getChallenge(env, code));
-      if (prefixed || hasChallenge) {
-        const { matched } = await matchChallenge(env, code, openid);
+      const { exists, matched } = await matchChallenge(env, code, openid);
+      if (prefixed || exists) {
         return reply(matched ? '登录成功！请返回网页继续。' : '验证码无效或已过期，请回到网页重新获取。');
       }
       // 纯数字且没有对应挑战码 → 落回转发（搜文章 / 时光机）
     }
   }
 
-  // 其余消息原样转发给博客时光机。
-  return forward(env, body, url, ctx);
-}
-
-// 把原始请求（同一 query 串 + 同一 body）POST 给博客 /api/wechat/mp。
-// 博客用同一个公众号 Token 重新验签，所以转发是透明的。微信 5 秒超时，所以转发
-// 设 4 秒超时：超时则先回空体 ack（避免微信重试），再把转发丢到 waitUntil 后台补做。
-async function forward(env, body, url, ctx) {
-  // 绑定博客前端 Worker，由它校验回源身份并转发到 NAS。
-  const targetUrl = `https://origin.imsuk.cn/api/wechat/mp${url.search}`;
-  const headers = { 'content-type': 'text/xml; charset=UTF-8' };
-  const originAuth = env?.ORIGIN_AUTH_TOKEN;
-  if (originAuth) headers['X-Origin-Auth'] = originAuth;
-
-  const doFetch = () =>
-    env?.BLOG
-      ? env.BLOG.fetch(new Request(targetUrl, { method: 'POST', headers, body }))
-      : fetch(targetUrl, { method: 'POST', headers, body });
-
-  const start = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
+  // 透传原始 query 和 XML。访客搜索、站长草稿及发布权限全部交给博客。
+  // 只发一次，超时后不能重送，尤其是可能写入草稿的消息。
   try {
-    const resp = await (env?.BLOG
-      ? env.BLOG.fetch(new Request(targetUrl, { method: 'POST', headers, body, signal: controller.signal }))
-      : fetch(targetUrl, { method: 'POST', headers, body, signal: controller.signal }));
-    clearTimeout(timer);
-    const text = await resp.text();
-    return xml(text, resp.status);
-  } catch (error) {
-    clearTimeout(timer);
-    // 超时也要让博客收到这条消息：丢到后台补发（博客按 MsgId 去重，不会重复处理）
-    if (ctx) {
-      ctx.waitUntil(doFetch().catch(() => undefined));
-    }
-    return xml('');
+    const response = await env.blog(url.search, body);
+    if (response.status !== 200) throw Error('Blog unavailable');
+    if (msgType.toLowerCase() === 'text' && !response.text.trim()) throw Error('Empty reply');
+    return xml(response.text);
+  } catch {
+    return reply('博客服务暂时无法响应，请稍后再试。');
   }
 }
 
@@ -140,38 +117,11 @@ async function handleAuthorize(request, env) {
   if (clientId !== reqEnv(env, 'OAUTH_CLIENT_ID')) return errorPage('client_id 不匹配');
   if (redirectUri !== reqEnv(env, 'OAUTH_REDIRECT_URI')) return errorPage('redirect_uri 不匹配');
 
-  const code = randomDigits(6);
-  await createChallenge(env, code, state, redirectUri, clientId);
-
-  // 二维码内联成 data URI：页面不依赖外链，一次请求全到手。
-  const qr = await getQrDataUri(env?.WECHAT_MP_QR_URL || '');
-  return new Response(page(code, qr, redirectUri, state), {
+  const { code, proof } = await createChallenge(env);
+  return new Response(page(code, env.qr, redirectUri, state, proof), {
     status: 200,
     headers: { 'content-type': 'text/html; charset=UTF-8', 'cache-control': 'no-store' },
   });
-}
-
-// 抓取二维码转 base64 data URI；用 Cloudflare 边缘缓存（7 天）加速后续请求。
-async function getQrDataUri(qrUrl) {
-  if (!qrUrl) return '';
-  try {
-    const resp = await fetch(qrUrl, { cf: { cacheTtl: 604800, cacheEverything: true } });
-    if (!resp.ok) return '';
-    const mime = resp.headers.get('content-type') || 'image/jpeg';
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    return `data:${mime};base64,${bytesToBase64(buf)}`;
-  } catch {
-    return '';
-  }
-}
-
-function bytesToBase64(bytes) {
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
 }
 
 // ---- OAuth2 /status：轮询验证码是否命中。wait=1 时长轮询，服务端挂着等命中即返回 ----
@@ -181,12 +131,13 @@ async function handleStatus(request, env) {
   const code = url.searchParams.get('code') ?? '';
   if (!/^[0-9]{4,8}$/.test(code)) return fail(400, 'bad_code', 'code 非法');
   const wait = url.searchParams.get('wait') === '1';
+  const proof = request.headers.get('X-MP-Flow') || '';
 
   // 立即查一次
-  let challenge = await getChallenge(env, code);
+  let challenge = await getChallenge(env, code, proof);
   if (!challenge) return ok({ status: 'expired' });
-  if (challenge.openid !== '' && challenge.auth_code !== '') {
-    return ok({ status: 'success', code: challenge.auth_code });
+  if (challenge.code) {
+    return ok({ status: 'success', code: challenge.code });
   }
   if (!wait) return ok({ status: 'pending' });
 
@@ -194,10 +145,11 @@ async function handleStatus(request, env) {
   const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
     await sleep(1000);
-    challenge = await getChallenge(env, code);
+    if (request.signal.aborted) break;
+    challenge = await getChallenge(env, code, proof);
     if (!challenge) return ok({ status: 'expired' });
-    if (challenge.openid !== '' && challenge.auth_code !== '') {
-      return ok({ status: 'success', code: challenge.auth_code });
+    if (challenge.code) {
+      return ok({ status: 'success', code: challenge.code });
     }
   }
   return ok({ status: 'pending' });
@@ -223,18 +175,18 @@ async function handleToken(request, env) {
     clientSecret = basic.secret;
   }
 
-  if (clientId !== reqEnv(env, 'OAUTH_CLIENT_ID') || clientSecret !== reqEnv(env, 'OAUTH_CLIENT_SECRET')) {
+  const supplied = Buffer.from(clientSecret);
+  const expected = Buffer.from(reqEnv(env, 'OAUTH_CLIENT_SECRET'));
+  if (clientId !== reqEnv(env, 'OAUTH_CLIENT_ID') || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
     return fail(401, 'bad_client', 'client 凭据不匹配');
   }
 
   const authCode = form.get('code') ?? '';
   if (!authCode) return fail(400, 'bad_code', '缺少 code');
 
-  const openid = await consumeAuthCode(env, authCode);
-  if (!openid) return fail(400, 'bad_code', 'code 无效或已过期');
-
-  const accessToken = await mintAccessToken(env, openid);
-  return ok({ access_token: accessToken, token_type: 'Bearer', expires_in: 3600 });
+  const accessToken = await exchangeCode(env, authCode);
+  if (!accessToken) return fail(400, 'bad_code', 'code 无效或已过期');
+  return ok({ access_token: accessToken, token_type: 'Bearer', expires_in: TOKEN_SECONDS });
 }
 
 // ---- OAuth2 /userinfo：Bearer token 换用户 ----
@@ -268,12 +220,11 @@ function basicAuth(request) {
   }
 }
 
-function page(code, qr, redirectUri, state) {
-  const qrBlock = qr
-    ? `<img class="qr" src="${qr}" alt="公众号二维码" />`
-    : `<div class="qr qr-empty">暂无二维码</div>`;
-  const safeState = JSON.stringify(state);
-  const safeRedirect = JSON.stringify(redirectUri);
+function page(code, qr, redirectUri, state, proof) {
+  const qrBlock = `<img class="qr" src="${qr}" alt="公众号二维码" />`;
+  const scriptValue = value => JSON.stringify(value).replaceAll('<', '\\u003c');
+  const safeState = scriptValue(state);
+  const safeRedirect = scriptValue(redirectUri);
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -292,7 +243,6 @@ function page(code, qr, redirectUri, state) {
   .sub { font-size: 13px; color: #6b7280; margin: 0 0 16px; }
   .qr { width: 200px; height: 200px; object-fit: contain; margin: 0 auto 8px;
         border-radius: 10px; background: #fff; }
-  .qr-empty { display: grid; place-items: center; background: #f3f4f6; color: #9ca3af; font-size: 13px; }
   .step { font-size: 13px; color: #6b7280; margin: 0 0 12px; }
   .code-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 10px 0 6px; }
   .code { font-size: 42px; font-weight: 800; letter-spacing: .1em; line-height: 1;
@@ -317,7 +267,6 @@ function page(code, qr, redirectUri, state) {
     .send-hint b { color: #3ddc84; }
     .note { color: #6b7280; }
     .copy { border-color: #3a3f4b; }
-    .qr, .qr-empty { background: #fff; }
   }
 </style>
 </head>
@@ -340,6 +289,7 @@ function page(code, qr, redirectUri, state) {
 <script>
 const code = ${JSON.stringify(code)};
 const state = ${safeState};
+const proof = ${JSON.stringify(proof)};
 const redirectUri = ${safeRedirect};
 const statusEl = document.getElementById('status');
 const copyBtn = document.getElementById('copyBtn');
@@ -400,7 +350,11 @@ async function check(immediate) {
   if (immediate) setStatus('正在确认登录…');
   req.timer = setTimeout(() => req.controller.abort(), immediate ? 5000 : 10000);
   try {
-    const response = await fetch('/status?code=' + encodeURIComponent(code) + (immediate ? '' : '&wait=1'), {
+    const poll = new URL('./status', location.href.replace(/\\/+([?#]|$)/, '$1'));
+    poll.searchParams.set('code', code);
+    if (!immediate) poll.searchParams.set('wait', '1');
+    const response = await fetch(poll.href, {
+      headers: { 'X-MP-Flow': proof },
       signal: req.controller.signal, cache: 'no-store',
     });
     if (!response.ok) throw new Error('status');
