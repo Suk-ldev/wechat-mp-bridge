@@ -190,8 +190,8 @@ async function handleStatus(request, env) {
   }
   if (!wait) return ok({ status: 'pending' });
 
-  // 长轮询：最多挂 20 秒，每 1 秒查一次，命中立刻返回
-  const deadline = Date.now() + 20000;
+  // 每秒检查一次。缩短单次等待，给移动网络断开后的浏览器重连留出余量。
+  const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
     await sleep(1000);
     challenge = await getChallenge(env, code);
@@ -306,6 +306,9 @@ function page(code, qr, redirectUri, state) {
   .status { font-size: 14px; min-height: 20px; color: #6b7280; }
   .status.err { color: #d93025; }
   .status.ok { color: #0a7d44; }
+  .check { margin-top: 10px; padding: 8px 12px; border: none; background: none;
+           color: inherit; font-size: 14px; text-decoration: underline; cursor: pointer; }
+  .check:disabled { opacity: .55; cursor: wait; }
 
   @media (prefers-color-scheme: dark) {
     body { background: #111318; color: #e6e8ee; }
@@ -331,7 +334,8 @@ function page(code, qr, redirectUri, state) {
     </div>
     <p class="send-hint">发送 <b>登录${code}</b></p>
     <p class="note">直接发数字 ${code} 也可以</p>
-    <div class="status" id="status">等待发送…</div>
+    <div class="status" id="status" role="status">等待发送…</div>
+    <button type="button" class="check" id="checkBtn">已发送，立即检查</button>
   </div>
 <script>
 const code = ${JSON.stringify(code)};
@@ -372,41 +376,78 @@ function redirectWith(authCode) {
   location.href = target.toString();
 }
 
-// 长轮询：服务端挂着等命中，命中立刻返回，不依赖浏览器后台标签页的定时器。
-let polling = false;
-async function loop() {
-  if (finished || polling) return;
-  polling = true;
+// 切到微信后浏览器可能冻结原来的请求。回来时重新查一次当前状态，
+// 只让最新请求更新页面，即使旧请求不响应 abort 也不会重复跳转。
+const checkBtn = document.getElementById('checkBtn');
+let current = null;
+let retryTimer;
+
+function pause() {
+  clearTimeout(retryTimer);
+  if (current) {
+    clearTimeout(current.timer);
+    current.controller.abort();
+    current = null;
+  }
+  checkBtn.disabled = false;
+}
+
+async function check(immediate) {
+  if (finished || document.hidden || current) return;
+  const req = { controller: new AbortController(), immediate };
+  current = req;
+  checkBtn.disabled = immediate;
+  if (immediate) setStatus('正在确认登录…');
+  req.timer = setTimeout(() => req.controller.abort(), immediate ? 5000 : 10000);
   try {
-    while (!finished) {
-      let res;
-      try {
-        res = await fetch('/status?code=' + encodeURIComponent(code) + '&wait=1').then((r) => r.json());
-      } catch (e) {
-        setStatus('网络异常，重试中…');
-        await new Promise((r) => setTimeout(r, 1000));
-        continue;
-      }
-      if (res.ok && res.status === 'success' && res.code) {
-        finished = true;
-        setStatus('登录成功，正在跳转…');
-        redirectWith(res.code);
-        break;
-      }
-      if (res.status === 'expired') {
-        finished = true;
-        setStatus('验证码已过期，请关闭页面重新登录', true);
-        break;
-      }
+    const response = await fetch('/status?code=' + encodeURIComponent(code) + (immediate ? '' : '&wait=1'), {
+      signal: req.controller.signal, cache: 'no-store',
+    });
+    if (!response.ok) throw new Error('status');
+    const data = await response.json();
+    if (current !== req) return;
+    if (!data.ok) throw new Error('status');
+    if (data.status === 'success' && data.code) {
+      finished = true;
+      checkBtn.hidden = true;
+      setStatus('登录成功，正在跳转…');
+      redirectWith(data.code);
+    } else if (data.status === 'expired') {
+      finished = true;
+      checkBtn.hidden = true;
+      setStatus('验证码已过期，请关闭页面重新登录', true);
+    } else if (data.status === 'pending') {
       setStatus('等待发送…');
+      retryTimer = setTimeout(() => check(false), 0);
+    } else {
+      throw new Error('status');
     }
+  } catch {
+    if (current !== req || finished) return;
+    setStatus('暂时无法确认，正在重试…', true);
+    retryTimer = setTimeout(() => check(true), 1000);
   } finally {
-    polling = false;
+    clearTimeout(req.timer);
+    if (current === req) {
+      current = null;
+      checkBtn.disabled = false;
+    }
   }
 }
-loop();
-document.addEventListener('visibilitychange', () => { if (!document.hidden) loop(); });
-window.addEventListener('focus', loop);
+
+function refreshStatus() {
+  if (finished || document.hidden || current?.immediate) return;
+  pause();
+  check(true);
+}
+
+document.addEventListener('visibilitychange', () => document.hidden ? pause() : refreshStatus());
+window.addEventListener('pagehide', pause);
+window.addEventListener('pageshow', event => { if (event.persisted) refreshStatus(); });
+window.addEventListener('focus', refreshStatus);
+window.addEventListener('online', refreshStatus);
+checkBtn.addEventListener('click', refreshStatus);
+check(false);
 </script>
 </body>
 </html>`;
