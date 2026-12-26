@@ -17,6 +17,7 @@ services:
     networks: [blog, panel]
     ports:
       - "0.0.0.0:18787:8080"
+      - "[::]:18787:8080"
     volumes:
       - ./app:/srv:ro
       - ./files:/files:ro
